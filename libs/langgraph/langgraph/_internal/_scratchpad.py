@@ -17,3 +17,13 @@ class PregelScratchpad:
     resume: list[Any]
     # subgraph
     subgraph_counter: Callable[[], int]
+    # Per-interrupt-site resume queues (gh-7780). Keyed by
+    # (source_filename, source_lineno) of the interrupt() call so the
+    # key is stable across checkpoint/restore. Mutated in place even
+    # though the dataclass is frozen.
+    resume_by_site: dict[tuple[str, int], list[Any]] = dataclasses.field(
+        default_factory=dict
+    )
+    site_visit_counters: dict[tuple[str, int], int] = dataclasses.field(
+        default_factory=dict
+    )

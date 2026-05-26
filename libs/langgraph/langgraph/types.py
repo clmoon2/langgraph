@@ -897,23 +897,52 @@ def interrupt(value: Any) -> Any:
     from langgraph.config import get_config
     from langgraph.errors import GraphInterrupt
 
+    import sys
+
     conf = get_config()["configurable"]
-    # track interrupt index
     scratchpad = conf[CONFIG_KEY_SCRATCHPAD]
-    idx = scratchpad.interrupt_counter()
-    # find previous resume values
-    if scratchpad.resume:
-        if idx < len(scratchpad.resume):
+
+    # Identify the calling site at the source level. This is what lets us
+    # tell "same site, next loop iteration" apart from "next site, same
+    # iteration", which the positional counter alone cannot do. f_code and
+    # f_lineno are stable across checkpoint/restore because they reference
+    # the source file rather than any runtime address.
+    caller = sys._getframe(1)
+    site_key = (caller.f_code.co_filename, caller.f_lineno)
+
+    visit_idx = scratchpad.site_visit_counters.get(site_key, 0)
+    site_queue = scratchpad.resume_by_site.get(site_key)
+
+    # Replay path: this site has been visited before during a previous
+    # invocation, and we have a stored resume value for the visit we are
+    # now re-entering.
+    if site_queue is not None and visit_idx < len(site_queue):
+        scratchpad.site_visit_counters[site_key] = visit_idx + 1
+        conf[CONFIG_KEY_SEND]([(RESUME, scratchpad.resume)])
+        return site_queue[visit_idx]
+
+    # Legacy positional fallback. Only active when the per-site map is
+    # empty, which happens for checkpoints saved before the gh-7780
+    # migration shim populated resume_by_site. Once any site has a queue
+    # entry this branch is bypassed.
+    if not scratchpad.resume_by_site:
+        idx = scratchpad.interrupt_counter()
+        if scratchpad.resume and idx < len(scratchpad.resume):
             conf[CONFIG_KEY_SEND]([(RESUME, scratchpad.resume)])
             return scratchpad.resume[idx]
-    # find current resume value
+
+    # New resume value: append to both the per-site queue and the flat
+    # resume list (so downstream serializers that still expect the flat
+    # shape keep working during the deprecation window).
     v = scratchpad.get_null_resume(True)
     if v is not None:
-        assert len(scratchpad.resume) == idx, (scratchpad.resume, idx)
+        scratchpad.resume_by_site.setdefault(site_key, []).append(v)
+        scratchpad.site_visit_counters[site_key] = visit_idx + 1
         scratchpad.resume.append(v)
         conf[CONFIG_KEY_SEND]([(RESUME, scratchpad.resume)])
         return v
-    # no resume value found
+
+    # No resume value found
     raise GraphInterrupt(
         (
             Interrupt.from_ns(
